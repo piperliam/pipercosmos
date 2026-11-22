@@ -1,5 +1,6 @@
 % NASA GMAT Script - Lunar Photon (AAS 23-287) Matched 2024-2025 Escape Trajectory
 % Trial 141 | Escape: 2024 DEC 24 23:36:28 | C3: +1.2926 km^2/s^2 | Sep2022 Rp: 8,071.9 km
+% Note that this is not the full trajectory including the M1-M7 Burns. Coming to an update near you...
 
 %----------------------------------------
 %---------- Spacecraft
