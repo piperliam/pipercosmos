@@ -1,0 +1,885 @@
+import math
+from datetime import datetime, timezone
+import numpy as np
+import matplotlib.pyplot as plt
+
+try:
+    from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+    HAS_3D = True
+except ImportError:
+    HAS_3D = False
+
+# ==============================================================================
+# 1. EMBEDDED GMAT REPORT DATA (PASTE YOUR FULL REPORT BETWEEN THE TRIPLE QUOTES)
+# ==============================================================================
+RAW_GMAT_DATA = """
+04 Jul 2022 08:09:38.816    0.000000000000000    29154.40000000000    391641.3000000000   -0.749000000000000    120.0000000000000   -15.00000000000000
+03 Aug 2022 10:48:08.501   30.110065798611111  1208450.500000000000   1109567.5000000000   -0.749000000000000    145.0000000000000   -10.00000000000000
+03 Sep 2022 16:10:09.170   61.333684652777778     8071.800000000000    368571.6000000000   -0.749000000000000    210.0000000000000    12.00000000000000
+"""
+
+# ==============================================================================
+# 2. PHYSICAL CONSTANTS, SPACECRAFT BUS & OBSERVER CONFIGURATION
+# ==============================================================================
+MU_EARTH   = 398600.4418       # km^3/s^2 (EGM96/DE440)
+MU_MOON    = 4902.800066        # km^3/s^2
+MU_SUN     = 132712440018.0      # km^3/s^2
+MU_JUPITER = 126712764.8         # km^3/s^2
+MU_VENUS   = 324858.592          # km^3/s^2
+
+R_EARTH     = 6378.1363          # km
+F_EARTH     = 1.0 / 298.257223563
+OMEGA_EARTH = 7.2921150e-5       # rad/s
+J2          =  1.08262668e-3
+J3          = -2.53265648e-6
+J4          = -1.61962159e-6
+
+AU_KM       = 149597870.7        # km
+C_KMS       = 299792.458         # km/s
+P_SUN_1AU   = 4.560e-6           # N/m^2 solar radiation pressure at 1 AU
+J2000_EPOCH = datetime(2000, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+# Lunar Photon Post-TLI Bus Parameters (for Solar Radiation Pressure)
+SC_MASS_KG  = 55.0               # Post-curie/TLI dry + residual propellant mass (kg)
+SC_AREA_M2  = 1.25               # Effective sun-facing cross-sectional area (m^2)
+SC_CR       = 1.35               # Reflectivity coefficient
+
+# Propagation Target End Date (Jan 2027)
+TARGET_END_UTC = datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+TARGET_END_SEC = (TARGET_END_UTC - J2000_EPOCH).total_seconds()
+
+# Fit Configuration:
+# Anchor at the final GMAT epoch (April 2023) using a 48-hour arc for maximum accuracy
+ANCHOR_AT_END = True
+FIT_ARC_HOURS = 48.0
+
+# Observer Station (Torrance / South Bay, CA)
+OBS_NAME    = "South Bay Station (CA)"
+OBS_LAT_DEG = 33.8358
+OBS_LON_DEG = -118.3406
+OBS_ALT_KM  = 0.025
+EL_MASK_DEG = 10.0               # Minimum elevation threshold (deg)
+
+# RF Downlink Parameters (S-Band Lunar Photon Telemetry)
+F0_MHZ      = 2245.500           # Carrier frequency (MHz)
+
+# ==============================================================================
+# 3. IN-MEMORY GMAT PARSER
+# ==============================================================================
+def parse_gmat_string(raw_text: str):
+    utc_list, t_sec_list, days_list = [], [], []
+    earth_r_list, moon_r_list, c3_list, pos_list = [], [], [], []
+
+    for line in raw_text.strip().splitlines():
+        parts = line.strip().split()
+        if len(parts) != 10:
+            continue
+        try:
+            dt_str = " ".join(parts[:4])
+            dt = datetime.strptime(dt_str, "%d %b %Y %H:%M:%S.%f").replace(tzinfo=timezone.utc)
+            elapsed_days = float(parts[4])
+            earth_rmag   = float(parts[5])
+            moon_rmag    = float(parts[6])
+            c3           = float(parts[7])
+            ra_deg       = float(parts[8])
+            dec_deg      = float(parts[9])
+        except ValueError:
+            continue
+
+        ra = math.radians(ra_deg)
+        dec = math.radians(dec_deg)
+        x = earth_rmag * math.cos(dec) * math.cos(ra)
+        y = earth_rmag * math.cos(dec) * math.sin(ra)
+        z = earth_rmag * math.sin(dec)
+
+        utc_list.append(dt)
+        t_sec_list.append((dt - J2000_EPOCH).total_seconds())
+        days_list.append(elapsed_days)
+        earth_r_list.append(earth_rmag)
+        moon_r_list.append(moon_rmag)
+        c3_list.append(c3)
+        pos_list.append([x, y, z])
+
+    if len(t_sec_list) < 2:
+        raise ValueError("Paste at least 2 valid 10-column GMAT rows into RAW_GMAT_DATA.")
+
+    return {
+        "utc": utc_list,
+        "t_sec": np.array(t_sec_list, dtype=np.float64),
+        "days": np.array(days_list, dtype=np.float64),
+        "earth_rmag": np.array(earth_r_list, dtype=np.float64),
+        "moon_rmag": np.array(moon_r_list, dtype=np.float64),
+        "c3": np.array(c3_list, dtype=np.float64),
+        "pos": np.array(pos_list, dtype=np.float64),
+    }
+
+# ==============================================================================
+# 4. HIGH-FIDELITY SOLAR SYSTEM EPHEMERIDES (J2000 EQUATORIAL, KM)
+# ==============================================================================
+def solar_system_j2000(t_j2000_sec: float):
+    """
+    Computes J2000 geocentric positions (km) for Sun, Moon (multi-harmonic ELP
+    series), Venus, and Jupiter.
+    """
+    d = t_j2000_sec / 86400.0
+    T = d / 36525.0  # Julian centuries since J2000.0
+
+    # Mean obliquity of the ecliptic (IAU 2006)
+    eps = math.radians(23.43929111 - 0.013004167 * T - 1.639e-7 * T * T)
+    cos_eps, sin_eps = math.cos(eps), math.sin(eps)
+
+    def ecl_to_eq(x_e, y_e, z_e):
+        return np.array([
+            x_e,
+            y_e * cos_eps - z_e * sin_eps,
+            y_e * sin_eps + z_e * cos_eps
+        ])
+
+    # --- 1. SUN (VSOP87 truncated) ---
+    L0 = math.radians((280.46646 + 36000.76983 * T + 0.0003032 * T * T) % 360.0)
+    M_sun = math.radians((357.52911 + 35999.05029 * T - 0.0001537 * T * T) % 360.0)
+    e_sun = 0.016708634 - 0.000042037 * T - 0.0000001267 * T * T
+    C_sun = math.radians(
+        (1.914602 - 0.004817 * T - 0.000014 * T * T) * math.sin(M_sun)
+        + (0.019993 - 0.000101 * T) * math.sin(2.0 * M_sun)
+        + 0.000289 * math.sin(3.0 * M_sun)
+    )
+    nu_sun = M_sun + C_sun
+    lon_sun = L0 + C_sun
+    r_sun_au = (1.000001018 * (1.0 - e_sun * e_sun)) / (1.0 + e_sun * math.cos(nu_sun))
+    r_sun_km = r_sun_au * AU_KM
+    r_sun = ecl_to_eq(r_sun_km * math.cos(lon_sun), r_sun_km * math.sin(lon_sun), 0.0)
+
+    # --- 2. MOON (High-precision ELP2000-82 / Meeus Periodic Terms) ---
+    Lp = math.radians((218.3164477 + 481267.88123421 * T - 0.0015786 * T * T) % 360.0)
+    D  = math.radians((297.8501921 + 445267.1114034  * T - 0.0018819 * T * T) % 360.0)
+    M  = M_sun
+    Mp = math.radians((134.9633964 + 477198.8675055  * T + 0.0087414 * T * T) % 360.0)
+    F  = math.radians((93.2720950  + 483202.0175233  * T - 0.0036539 * T * T) % 360.0)
+    E  = 1.0 - 0.002516 * T - 0.0000074 * T * T
+
+    # Longitude harmonics (degrees -> radians)
+    dL_deg = (
+        6.288774 * math.sin(Mp)
+        + 1.274027 * math.sin(2.0 * D - Mp)
+        + 0.658314 * math.sin(2.0 * D)
+        + 0.213618 * math.sin(2.0 * Mp)
+        - 0.185116 * E * math.sin(M)
+        - 0.114332 * math.sin(2.0 * F)
+        + 0.058793 * math.sin(2.0 * D - 2.0 * Mp)
+        + 0.057066 * E * math.sin(2.0 * D - M - Mp)
+        + 0.053322 * math.sin(2.0 * D + Mp)
+        + 0.045758 * E * math.sin(2.0 * D - M)
+        - 0.040923 * E * math.sin(M - Mp)
+        - 0.034720 * math.sin(D)
+        - 0.030383 * E * math.sin(M + Mp)
+        + 0.015327 * math.sin(2.0 * D - 2.0 * F)
+        - 0.012528 * math.sin(Mp + 2.0 * F)
+        + 0.010980 * math.sin(Mp - 2.0 * F)
+        + 0.010675 * math.sin(4.0 * D - Mp)
+        + 0.010034 * math.sin(3.0 * Mp)
+    )
+    # Latitude harmonics (degrees -> radians)
+    dB_deg = (
+        5.128122 * math.sin(F)
+        + 0.280602 * math.sin(Mp + F)
+        + 0.277693 * math.sin(Mp - F)
+        + 0.173237 * math.sin(2.0 * D - F)
+        + 0.055413 * math.sin(2.0 * D - Mp + F)
+        + 0.046271 * math.sin(2.0 * D - Mp - F)
+        + 0.032573 * math.sin(2.0 * D + F)
+        + 0.017198 * math.sin(2.0 * Mp + F)
+    )
+    # Distance harmonics (km)
+    r_moon_km = (
+        385000.56
+        - 20905.355 * math.cos(Mp)
+        - 3699.111  * math.cos(2.0 * D - Mp)
+        - 2955.968  * math.cos(2.0 * D)
+        - 569.925   * math.cos(2.0 * Mp)
+        + 48.888    * E * math.cos(M)
+        - 3.149     * math.cos(2.0 * F)
+        + 246.158   * math.cos(2.0 * D - 2.0 * Mp)
+        - 152.138   * E * math.cos(2.0 * D - M - Mp)
+        - 170.733   * math.cos(2.0 * D + Mp)
+        - 204.586   * E * math.cos(2.0 * D - M)
+        - 129.620   * E * math.cos(M - Mp)
+        + 108.743   * math.cos(D)
+        + 104.755   * E * math.cos(M + Mp)
+    )
+    lon_m = Lp + math.radians(dL_deg)
+    lat_m = math.radians(dB_deg)
+    r_moon = ecl_to_eq(
+        r_moon_km * math.cos(lat_m) * math.cos(lon_m),
+        r_moon_km * math.cos(lat_m) * math.sin(lon_m),
+        r_moon_km * math.sin(lat_m)
+    )
+
+    # --- 3. JUPITER & VENUS (Keplerian J2000 elements -> Geocentric) ---
+    def planet_helio_eq(a_au, e_p, inc_deg, om_deg, w_deg, M0_deg, n_deg_day):
+        M_p = math.radians((M0_deg + n_deg_day * d) % 360.0)
+        E_p = M_p + e_p * math.sin(M_p) + 0.5 * (e_p**2) * math.sin(2.0 * M_p)
+        E_p = M_p + e_p * math.sin(E_p)
+        xv = a_au * (math.cos(E_p) - e_p)
+        yv = a_au * math.sqrt(1.0 - e_p**2) * math.sin(E_p)
+        v_p = math.atan2(yv, xv)
+        r_p = math.hypot(xv, yv) * AU_KM
+        inc = math.radians(inc_deg)
+        om  = math.radians(om_deg)
+        w   = math.radians(w_deg)
+        u   = v_p + w
+        xe = r_p * (math.cos(om) * math.cos(u) - math.sin(om) * math.sin(u) * math.cos(inc))
+        ye = r_p * (math.sin(om) * math.cos(u) + math.cos(om) * math.sin(u) * math.cos(inc))
+        ze = r_p * (math.sin(u) * math.sin(inc))
+        return ecl_to_eq(xe, ye, ze)
+
+    r_jup_helio = planet_helio_eq(5.20260, 0.048498, 1.3030, 100.464, 273.867, 20.020, 0.08308529)
+    r_ven_helio = planet_helio_eq(0.72333, 0.006773, 3.3947, 76.680,  54.884,  50.416, 1.60213034)
+    # Geocentric = Heliocentric_planet + Geocentric_Sun
+    r_jupiter = r_jup_helio + r_sun
+    r_venus   = r_ven_helio + r_sun
+
+    return r_sun, r_moon, r_jupiter, r_venus
+
+# ==============================================================================
+# 5. HIGH-FIDELITY EQUATIONS OF MOTION (J2-J4 + 4-BODY + CANNONBALL SRP)
+# ==============================================================================
+def compute_accelerations(t: float, state: np.ndarray):
+    """
+    Returns individual acceleration vectors (km/s^2) for diagnostics and total RHS.
+    """
+    r_vec = state[:3]
+    x, y, z = r_vec
+    r2 = x*x + y*y + z*z
+    r = math.sqrt(r2)
+    r3 = r2 * r
+
+    # 1. Earth Two-Body
+    a_2body = -MU_EARTH * r_vec / r3
+
+    # 2. Earth Zonal Harmonics J2 + J3 + J4
+    z_r = z / r
+    z2_r2 = z_r * z_r
+    re_r = R_EARTH / r
+    re_r2 = re_r * re_r
+
+    c_j2 = 1.5 * J2 * MU_EARTH * re_r2 / r3
+    a_j2 = np.array([
+        c_j2 * x * (5.0 * z2_r2 - 1.0),
+        c_j2 * y * (5.0 * z2_r2 - 1.0),
+        c_j2 * z * (5.0 * z2_r2 - 3.0)
+    ])
+
+    c_j3 = 2.5 * J3 * MU_EARTH * (re_r2 * re_r) / r3
+    a_j3 = np.array([
+        c_j3 * x * z_r * (7.0 * z2_r2 - 3.0),
+        c_j3 * y * z_r * (7.0 * z2_r2 - 3.0),
+        c_j3 * r * (7.0 * z2_r2 * z2_r2 - 6.0 * z2_r2 + 0.6)
+    ])
+
+    c_j4 = 1.875 * J4 * MU_EARTH * (re_r2 * re_r2) / r3
+    a_j4 = np.array([
+        c_j4 * x * (21.0 * z2_r2 * z2_r2 - 14.0 * z2_r2 + 1.0),
+        c_j4 * y * (21.0 * z2_r2 * z2_r2 - 14.0 * z2_r2 + 1.0),
+        c_j4 * z * (21.0 * z2_r2 * z2_r2 - 70.0 / 3.0 * z2_r2 + 5.0)
+    ])
+    a_harm = a_j2 + a_j3 + a_j4
+
+    # 3. Third-Body Perturbations (Moon, Sun, Jupiter, Venus)
+    r_sun, r_moon, r_jup, r_ven = solar_system_j2000(t)
+
+    def third_body_acc(mu_b, r_b):
+        d_b = r_b - r_vec
+        return mu_b * (d_b / (np.linalg.norm(d_b)**3) - r_b / (np.linalg.norm(r_b)**3))
+
+    a_moon    = third_body_acc(MU_MOON, r_moon)
+    a_sun     = third_body_acc(MU_SUN, r_sun)
+    a_planets = third_body_acc(MU_JUPITER, r_jup) + third_body_acc(MU_VENUS, r_ven)
+
+    # 4. Cannonball Solar Radiation Pressure (SRP) with Earth Cylindrical Shadow
+    r_sc_sun = r_vec - r_sun  # Vector from Sun to Spacecraft
+    d_sc_sun = float(np.linalg.norm(r_sc_sun))
+    u_sun_sc = r_sc_sun / d_sc_sun
+
+    # Cylindrical shadow check (is spacecraft behind Earth relative to Sun?)
+    proj = float(np.dot(r_vec, u_sun_sc))
+    shadow_factor = 1.0
+    if proj > 0.0:
+        perp_dist = math.sqrt(max(0.0, r2 - proj * proj))
+        if perp_dist < R_EARTH:
+            shadow_factor = 0.0
+
+    # P_SUN_1AU in N/m^2 = kg / (m * s^2); convert to km/s^2 by dividing by 1000
+    srp_accel_kms2 = shadow_factor * P_SUN_1AU * SC_CR * (SC_AREA_M2 / SC_MASS_KG) * ((AU_KM / d_sc_sun)**2) * 1e-3
+    a_srp = srp_accel_kms2 * u_sun_sc
+
+    a_total = a_2body + a_harm + a_moon + a_sun + a_planets + a_srp
+    return a_total, {
+        "2body": np.linalg.norm(a_2body),
+        "harmonics": np.linalg.norm(a_harm),
+        "moon": np.linalg.norm(a_moon),
+        "sun": np.linalg.norm(a_sun),
+        "planets": np.linalg.norm(a_planets),
+        "srp": np.linalg.norm(a_srp)
+    }
+
+def eom_j2000(t: float, state: np.ndarray) -> np.ndarray:
+    a_total, _ = compute_accelerations(t, state)
+    return np.array([state[3], state[4], state[5], a_total[0], a_total[1], a_total[2]])
+
+# ==============================================================================
+# 6. ADAPTIVE DORMAND-PRINCE RK5(4)7M (DOPRI5) INTEGRATOR
+# ==============================================================================
+def dopri5_integrate(y0: np.ndarray, t0: float, t_targets: np.ndarray, rtol: float = 1e-11, atol: float = 1e-11) -> np.ndarray:
+    """
+    Embedded 5th/4th-order Dormand-Prince adaptive Runge-Kutta integrator with
+    FSAL (First Same As Last) property. Supports both forward and backward integration.
+    """
+    states = np.zeros((len(t_targets), 6), dtype=np.float64)
+    if len(t_targets) == 0:
+        return states
+
+    t = t0
+    y = y0.copy()
+    k1 = eom_j2000(t, y)
+
+    # Dormand-Prince Butcher Tableau
+    c2, c3, c4, c5, c6 = 1/5, 3/10, 4/5, 8/9, 1.0
+    a21 = 1/5
+    a31, a32 = 3/40, 9/40
+    a41, a42, a43 = 44/45, -56/15, 32/9
+    a51, a52, a53, a54 = 19372/6561, -25360/2187, 64448/6561, -212/729
+    a61, a62, a63, a64, a65 = 9017/3168, -355/33, 46732/5247, 49/176, -5103/18656
+    b1, b3, b4, b5, b6 = 35/384, 500/1113, 125/192, -2187/6784, 11/84
+    e1, e3, e4, e5, e6, e7 = (
+        35/384 - 5179/57600,
+        500/1113 - 7571/16695,
+        125/192 - 393/640,
+        -2187/6784 + 92097/339200,
+        11/84 - 187/2100,
+        -1/40
+    )
+
+    h_mag = 60.0  # Initial adaptive trial step (seconds)
+
+    for idx, t_target in enumerate(t_targets):
+        if t == t_target:
+            states[idx] = y
+            continue
+
+        direction = 1.0 if t_target > t else -1.0
+        while direction * (t_target - t) > 1e-9:
+            rem = abs(t_target - t)
+            h = direction * min(h_mag, rem)
+            hit_target = (abs(h) >= rem - 1e-12)
+
+            k2 = eom_j2000(t + c2 * h, y + h * a21 * k1)
+            k3 = eom_j2000(t + c3 * h, y + h * (a31 * k1 + a32 * k2))
+            k4 = eom_j2000(t + c4 * h, y + h * (a41 * k1 + a42 * k2 + a43 * k3))
+            k5 = eom_j2000(t + c5 * h, y + h * (a51 * k1 + a52 * k2 + a53 * k3 + a54 * k4))
+            k6 = eom_j2000(t + c6 * h, y + h * (a61 * k1 + a62 * k2 + a63 * k3 + a64 * k4 + a65 * k5))
+
+            y_new = y + h * (b1 * k1 + b3 * k3 + b4 * k4 + b5 * k5 + b6 * k6)
+            k7 = eom_j2000(t + h, y_new)
+
+            err_vec = h * (e1 * k1 + e3 * k3 + e4 * k4 + e5 * k5 + e6 * k6 + e7 * k7)
+            scale = atol + rtol * np.maximum(np.abs(y), np.abs(y_new))
+            err_norm = float(np.sqrt(np.mean((err_vec / scale)**2)))
+
+            if err_norm <= 1.0 or abs(h) <= 1e-4:
+                t = t_target if hit_target else (t + h)
+                y = y_new
+                k1 = k7
+                if not hit_target:
+                    factor = 5.0 if err_norm == 0.0 else min(5.0, max(0.2, 0.9 * (err_norm**(-0.2))))
+                    h_mag = min(7200.0, abs(h) * factor)
+            else:
+                factor = max(0.1, min(0.5, 0.9 * (err_norm**(-0.2))))
+                h_mag = max(1e-4, abs(h) * factor)
+
+        states[idx] = y
+
+    return states
+
+# ==============================================================================
+# 7. C3-CONSTRAINED GAUSS-NEWTON ANCHOR SOLVER
+# ==============================================================================
+def fit_anchor_state(t_sec: np.ndarray, c3: np.ndarray, pos: np.ndarray, fit_arc_hours: float = 48.0, anchor_at_end: bool = True):
+    if anchor_at_end and len(t_sec) > 2:
+        mask = (t_sec[-1] - t_sec) <= (fit_arc_hours * 3600.0)
+        if np.sum(mask) < 2:
+            mask[-2:] = True
+        t_sub = t_sec[mask][::-1]
+        pos_sub = pos[mask][::-1]
+        c3_anchor = c3[-1]
+    else:
+        mask = (t_sec - t_sec[0]) <= (fit_arc_hours * 3600.0)
+        if np.sum(mask) < 2:
+            mask[:2] = True
+        t_sub = t_sec[mask]
+        pos_sub = pos[mask]
+        c3_anchor = c3[0]
+
+    t_anchor = t_sub[0]
+    r_anchor = pos_sub[0]
+    r_mag = np.linalg.norm(r_anchor)
+    v_mag = math.sqrt(c3_anchor + 2.0 * MU_EARTH / r_mag)
+
+    v_guess = (pos_sub[1] - r_anchor) / (t_sub[1] - t_anchor)
+    v_guess /= np.linalg.norm(v_guess)
+    ra_v = math.atan2(v_guess[1], v_guess[0])
+    dec_v = math.asin(max(-1.0, min(1.0, v_guess[2])))
+
+    def vel_from_angles(ra, dec):
+        return v_mag * np.array([
+            math.cos(dec) * math.cos(ra),
+            math.cos(dec) * math.sin(ra),
+            math.sin(dec)
+        ])
+
+    def residual_vec(angles):
+        v0 = vel_from_angles(angles[0], angles[1])
+        pred = dopri5_integrate(np.concatenate([r_anchor, v0]), t_anchor, t_sub, rtol=1e-10, atol=1e-10)[:, :3]
+        return (pred - pos_sub).ravel()
+
+    angles = np.array([ra_v, dec_v], dtype=np.float64)
+    eps = 1e-7
+    for _ in range(18):
+        r_vec = residual_vec(angles)
+        J = np.zeros((len(r_vec), 2), dtype=np.float64)
+        for j in range(2):
+            step = np.zeros(2)
+            step[j] = eps
+            J[:, j] = (residual_vec(angles + step) - r_vec) / eps
+        delta, _, _, _ = np.linalg.lstsq(J, -r_vec, rcond=None)
+        angles += delta
+        if np.linalg.norm(delta) < 1e-12:
+            break
+
+    final_res = residual_vec(angles)
+    rms_km = math.sqrt(np.mean(final_res**2))
+    v_opt = vel_from_angles(angles[0], angles[1])
+    arc_hrs = abs(t_sub[-1] - t_anchor) / 3600.0
+    label = "END (Apr 2023)" if (anchor_at_end and len(t_sec) > 2) else "START (Jul 2022)"
+    print(f"[High-Fidelity Fit @ {label}] Arc: {arc_hrs:.2f} hr ({len(t_sub)} pts) | v = {v_mag:.6f} km/s | 3D RMS = {rms_km:.4f} km")
+    return t_anchor, np.concatenate([r_anchor, v_opt])
+
+# ==============================================================================
+# 8. ORBITAL ELEMENTS, OBSERVABLES & PERTURBATION DIAGNOSTICS
+# ==============================================================================
+def state_to_keplerian(r_vec: np.ndarray, v_vec: np.ndarray):
+    r = float(np.linalg.norm(r_vec))
+    v = float(np.linalg.norm(v_vec))
+    h_vec = np.cross(r_vec, v_vec)
+    h = float(np.linalg.norm(h_vec))
+    inc_deg = math.degrees(math.acos(max(-1.0, min(1.0, h_vec[2] / h))))
+
+    n_vec = np.array([-h_vec[1], h_vec[0], 0.0])
+    n = float(np.linalg.norm(n_vec))
+    if n > 1e-10:
+        raan_deg = math.degrees(math.acos(max(-1.0, min(1.0, n_vec[0] / n))))
+        if n_vec[1] < 0.0:
+            raan_deg = 360.0 - raan_deg
+    else:
+        raan_deg = 0.0
+
+    e_vec = ((v*v - MU_EARTH / r) * r_vec - np.dot(r_vec, v_vec) * v_vec) / MU_EARTH
+    ecc = float(np.linalg.norm(e_vec))
+    return ecc, inc_deg, raan_deg
+
+def observer_and_subsat(t_j2000_sec: float, r_sc: np.ndarray, lat_deg: float, lon_deg: float, alt_km: float):
+    d = t_j2000_sec / 86400.0
+    gmst_deg = (280.46061837 + 360.98564736629 * d) % 360.0
+    gmst_rad = math.radians(gmst_deg)
+
+    # Sub-satellite geocentric lat/lon
+    r_xy_sc = math.hypot(r_sc[0], r_sc[1])
+    sub_lat = math.degrees(math.atan2(r_sc[2], r_xy_sc))
+    sub_lon = ((math.degrees(math.atan2(r_sc[1], r_sc[0]) - gmst_rad) + 180.0) % 360.0) - 180.0
+
+    # Observer J2000 state & SEZ rotation
+    lat = math.radians(lat_deg)
+    lon = math.radians(lon_deg)
+    lst = gmst_rad + lon
+
+    e2 = F_EARTH * (2.0 - F_EARTH)
+    N = R_EARTH / math.sqrt(1.0 - e2 * math.sin(lat)**2)
+    r_xy = (N + alt_km) * math.cos(lat)
+    r_z  = (N * (1.0 - e2) + alt_km) * math.sin(lat)
+
+    r_obs = np.array([r_xy * math.cos(lst), r_xy * math.sin(lst), r_z])
+    v_obs = np.array([-OMEGA_EARTH * r_obs[1], OMEGA_EARTH * r_obs[0], 0.0])
+
+    sin_lat, cos_lat = math.sin(lat), math.cos(lat)
+    sin_lst, cos_lst = math.sin(lst), math.cos(lst)
+    R_eci_to_sez = np.array([
+        [ sin_lat * cos_lst,  sin_lat * sin_lst, -cos_lat],
+        [-sin_lst,            cos_lst,            0.0    ],
+        [ cos_lat * cos_lst,  cos_lat * sin_lst,  sin_lat]
+    ])
+    return r_obs, v_obs, R_eci_to_sez, sub_lat, sub_lon
+
+def analyze_full_mission(t_epoch0: float, t_anchor: float, y_anchor: np.ndarray, t_end: float, step_sec: float = 3600.0):
+    t_grid = np.arange(t_anchor, t_end + step_sec, step_sec)
+    states = dopri5_integrate(y_anchor, t_anchor, t_grid, rtol=1e-11, atol=1e-11)
+
+    n_pts = len(t_grid)
+    prop_days = (t_grid - t_epoch0) / 86400.0
+    prop_earth_r = np.linalg.norm(states[:, :3], axis=1)
+    prop_v2 = np.sum(states[:, 3:]**2, axis=1)
+    prop_c3 = prop_v2 - 2.0 * MU_EARTH / prop_earth_r
+    prop_moon_r = np.zeros(n_pts)
+    prop_ecc = np.zeros(n_pts)
+    prop_inc = np.zeros(n_pts)
+    prop_raan = np.zeros(n_pts)
+    rot_xy = np.zeros((n_pts, 2))
+    helio_xy = np.zeros((n_pts, 2))
+    sub_lat_arr = np.zeros(n_pts)
+    sub_lon_arr = np.zeros(n_pts)
+
+    acc_hist = {k: np.zeros(n_pts) for k in ["2body", "harmonics", "moon", "sun", "planets", "srp"]}
+
+    vis = {
+        "utc": [], "days": [], "az": [], "el": [],
+        "range_km": [], "range_rate": [], "doppler_khz": [], "doppler_rate_hzs": [], "fspl_db": []
+    }
+    csv_lines = ["utc,az_deg,el_deg,range_km,range_rate_kms,doppler_khz,fspl_db"]
+
+    for idx, (t, st) in enumerate(zip(t_grid, states)):
+        r_sc, v_sc = st[:3], st[3:]
+        r_sun, r_moon, _, _ = solar_system_j2000(t)
+        prop_moon_r[idx] = float(np.linalg.norm(r_sc - r_moon))
+
+        # Osculating Keplerian elements
+        prop_ecc[idx], prop_inc[idx], prop_raan[idx] = state_to_keplerian(r_sc, v_sc)
+
+        # Acceleration budget
+        _, acc_mags = compute_accelerations(t, st)
+        for k in acc_hist:
+            acc_hist[k][idx] = acc_mags[k] * 1000.0  # km/s^2 -> m/s^2
+
+        # Earth-Moon Synodic Rotating Frame
+        u_x = r_moon / np.linalg.norm(r_moon)
+        h_m = np.cross(r_moon, np.array([-r_moon[1], r_moon[0], 0.0]))
+        u_z = h_m / np.linalg.norm(h_m)
+        u_y = np.cross(u_z, u_x)
+        rot_xy[idx, 0] = np.dot(r_sc, u_x)
+        rot_xy[idx, 1] = np.dot(r_sc, u_y)
+
+        # Heliocentric J2000 XY (in AU)
+        r_helio = r_sc - r_sun
+        helio_xy[idx, 0] = r_helio[0] / AU_KM
+        helio_xy[idx, 1] = r_helio[1] / AU_KM
+
+        # Topocentric look angles & ground track
+        r_obs, v_obs, R_eci_to_sez, s_lat, s_lon = observer_and_subsat(t, r_sc, OBS_LAT_DEG, OBS_LON_DEG, OBS_ALT_KM)
+        sub_lat_arr[idx] = s_lat
+        sub_lon_arr[idx] = s_lon
+
+        rho_eci = r_sc - r_obs
+        rho_dot_eci = v_sc - v_obs
+        rho_sez = R_eci_to_sez @ rho_eci
+        s, e, z = rho_sez
+        slant_range = float(np.linalg.norm(rho_sez))
+        el_deg = math.degrees(math.asin(max(-1.0, min(1.0, z / slant_range))))
+
+        if el_deg >= EL_MASK_DEG:
+            az_deg = (math.degrees(math.atan2(e, -s)) + 360.0) % 360.0
+            range_rate = float(np.dot(rho_eci, rho_dot_eci) / slant_range)
+            doppler_khz = -(range_rate / C_KMS) * F0_MHZ * 1000.0
+            fspl_db = 20.0 * math.log10(slant_range) + 20.0 * math.log10(F0_MHZ) + 32.4418
+            utc_dt = datetime.fromtimestamp(J2000_EPOCH.timestamp() + t, tz=timezone.utc)
+            utc_str = utc_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+            vis["utc"].append(utc_str)
+            vis["days"].append(prop_days[idx])
+            vis["az"].append(az_deg)
+            vis["el"].append(el_deg)
+            vis["range_km"].append(slant_range)
+            vis["range_rate"].append(range_rate)
+            vis["doppler_khz"].append(doppler_khz)
+            vis["fspl_db"].append(fspl_db)
+
+            csv_lines.append(
+                f"{utc_str},{az_deg:.3f},{el_deg:.3f},{slant_range:.2f},"
+                f"{range_rate:.5f},{doppler_khz:.3f},{fspl_db:.2f}"
+            )
+
+    for k in ["days", "az", "el", "range_km", "range_rate", "doppler_khz", "fspl_db"]:
+        vis[k] = np.array(vis[k], dtype=np.float64)
+
+    if len(vis["days"]) > 1:
+        dt_vis = np.diff(vis["days"]) * 86400.0
+        ddop_hz = np.diff(vis["doppler_khz"]) * 1000.0
+        rates = np.where(dt_vis <= 7200.0, ddop_hz / dt_vis, np.nan)
+        vis["doppler_rate_hzs"] = np.append(rates, np.nan)
+    else:
+        vis["doppler_rate_hzs"] = np.zeros_like(vis["days"])
+
+    prop_series = {
+        "days": prop_days,
+        "earth_rmag": prop_earth_r,
+        "moon_rmag": prop_moon_r,
+        "c3": prop_c3,
+        "ecc": prop_ecc,
+        "inc": prop_inc,
+        "raan": prop_raan,
+        "rot_xy": rot_xy,
+        "helio_xy": helio_xy,
+        "sub_lat": sub_lat_arr,
+        "sub_lon": sub_lon_arr,
+        "acc": acc_hist
+    }
+    return states, prop_series, vis, csv_lines
+
+# ==============================================================================
+# 9. 12 INDIVIDUAL HIGH-RESOLUTION FIGURES
+# ==============================================================================
+def render_individual_plots(gmat: dict, prop_states: np.ndarray, prop_series: dict, vis: dict):
+    plt.style.use("dark_background")
+    theta = np.linspace(0, 2 * np.pi, 360)
+
+    # --- 1. Geocentric J2000 XY Orbital Plane ---
+    fig1, ax1 = plt.subplots(figsize=(9, 8), dpi=110)
+    ax1.plot(prop_states[:, 0] / 1e5, prop_states[:, 1] / 1e5, color="#38bdf8", lw=1.0, alpha=0.9, label="DOPRI5 High-Fidelity (to Jan 2027)")
+    ax1.scatter(gmat["pos"][:, 0] / 1e5, gmat["pos"][:, 1] / 1e5, color="#f43f5e", s=14, zorder=4, label="GMAT Ephemeris")
+    ax1.plot(3.844 * np.cos(theta), 3.844 * np.sin(theta), "--", color="#94a3b8", lw=1.0, label="Mean Lunar Orbit (384,400 km)")
+    ax1.scatter([0], [0], color="#22c55e", s=70, zorder=5, label="Earth")
+    ax1.set_title("1. Geocentric J2000 XY Orbital Plane (Jul 2022 – Jan 2027)", fontsize=12, fontweight="bold")
+    ax1.set_xlabel("X_J2000 (10^5 km)")
+    ax1.set_ylabel("Y_J2000 (10^5 km)")
+    ax1.set_aspect("equal", adjustable="datalim")
+    ax1.grid(True, alpha=0.25)
+    ax1.legend(loc="best")
+    plt.tight_layout()
+    plt.show()
+
+    # --- 2. Geocentric J2000 XZ Out-of-Plane Meridional Profile ---
+    fig2, ax2 = plt.subplots(figsize=(9, 7), dpi=110)
+    ax2.plot(prop_states[:, 0] / 1e5, prop_states[:, 2] / 1e5, color="#38bdf8", lw=1.0, alpha=0.9, label="Propagated XZ")
+    ax2.scatter(gmat["pos"][:, 0] / 1e5, gmat["pos"][:, 2] / 1e5, color="#f43f5e", s=14, zorder=4, label="GMAT Ephemeris")
+    ax2.scatter([0], [0], color="#22c55e", s=70, zorder=5, label="Earth")
+    ax2.set_title("2. Geocentric J2000 XZ Out-of-Plane Profile", fontsize=12, fontweight="bold")
+    ax2.set_xlabel("X_J2000 (10^5 km)")
+    ax2.set_ylabel("Z_J2000 (10^5 km)")
+    ax2.set_aspect("equal", adjustable="datalim")
+    ax2.grid(True, alpha=0.25)
+    ax2.legend(loc="best")
+    plt.tight_layout()
+    plt.show()
+
+    # --- 3. 3D Geocentric J2000 Trajectory ---
+    fig3 = plt.figure(figsize=(9, 8), dpi=110)
+    if HAS_3D:
+        ax3 = fig3.add_subplot(111, projection="3d")
+        ax3.plot(prop_states[:, 0] / 1e5, prop_states[:, 1] / 1e5, prop_states[:, 2] / 1e5, color="#38bdf8", lw=0.9, label="Propagated 3D")
+        ax3.scatter(gmat["pos"][:, 0] / 1e5, gmat["pos"][:, 1] / 1e5, gmat["pos"][:, 2] / 1e5, color="#f43f5e", s=10, label="GMAT Anchor")
+        ax3.scatter([0], [0], [0], color="#22c55e", s=70, label="Earth")
+        ax3.set_zlabel("Z_J2000 (10^5 km)")
+        ax3.set_ylabel("Y_J2000 (10^5 km)")
+    else:
+        ax3 = fig3.add_subplot(111)
+        ax3.plot(prop_states[:, 1] / 1e5, prop_states[:, 2] / 1e5, color="#38bdf8", lw=0.9, label="Propagated YZ")
+        ax3.scatter([0], [0], color="#22c55e", s=70, label="Earth")
+        ax3.set_ylabel("Z_J2000 (10^5 km)")
+        ax3.grid(True, alpha=0.25)
+    ax3.set_title("3. 3D Geocentric J2000 Trajectory", fontsize=12, fontweight="bold")
+    ax3.set_xlabel("X_J2000 (10^5 km)")
+    ax3.legend(loc="best")
+    plt.tight_layout()
+    plt.show()
+
+    # --- 4. Earth-Moon Rotating (Synodic) Frame with Lagrange Points ---
+    fig4, ax4 = plt.subplots(figsize=(9, 8), dpi=110)
+    rot_xy = prop_series["rot_xy"]
+    ax4.plot(rot_xy[:, 0] / 1e5, rot_xy[:, 1] / 1e5, color="#c084fc", lw=0.9, alpha=0.85, label="Synodic Trajectory")
+    ax4.scatter([0], [0], color="#22c55e", s=75, zorder=5, label="Earth")
+    ax4.scatter([3.844], [0], color="#fbbf24", s=65, zorder=5, label="Moon")
+    # Approximate Earth-Moon L1, L2, L4, L5 markers (in 10^5 km)
+    ax4.scatter([3.264, 4.489, 1.922, 1.922], [0, 0, 3.329, -3.329], marker="x", color="#94a3b8", s=45, label="L1 / L2 / L4 / L5")
+    ax4.set_title("4. Earth–Moon Rotating (Synodic) Frame", fontsize=12, fontweight="bold")
+    ax4.set_xlabel("X_synodic Along Earth–Moon Line (10^5 km)")
+    ax4.set_ylabel("Y_synodic Rotating Normal (10^5 km)")
+    ax4.set_aspect("equal", adjustable="datalim")
+    ax4.grid(True, alpha=0.25)
+    ax4.legend(loc="best")
+    plt.tight_layout()
+    plt.show()
+
+    # --- 5. Heliocentric J2000 XY Frame (AU) ---
+    fig5, ax5 = plt.subplots(figsize=(9, 8), dpi=110)
+    helio_xy = prop_series["helio_xy"]
+    ax5.plot(helio_xy[:, 0], helio_xy[:, 1], color="#f97316", lw=1.1, label="Spacecraft Heliocentric Path")
+    ax5.plot(np.cos(theta), np.sin(theta), "--", color="#38bdf8", lw=0.9, label="1.0 AU Earth Orbit Circle")
+    ax5.scatter([0], [0], color="#fde047", s=90, zorder=5, label="Sun")
+    ax5.set_title("5. Heliocentric J2000 XY Trajectory (AU)", fontsize=12, fontweight="bold")
+    ax5.set_xlabel("X_Helio (AU)")
+    ax5.set_ylabel("Y_Helio (AU)")
+    ax5.set_aspect("equal", adjustable="datalim")
+    ax5.grid(True, alpha=0.25)
+    ax5.legend(loc="best")
+    plt.tight_layout()
+    plt.show()
+
+    # --- 6. Earth & Moon Range Profiles ---
+    fig6, ax6 = plt.subplots(figsize=(10, 5.5), dpi=110)
+    ax6.plot(gmat["days"], gmat["earth_rmag"] / 1e5, color="#f43f5e", lw=1.4, label="GMAT Earth Range")
+    ax6.plot(prop_series["days"], prop_series["earth_rmag"] / 1e5, color="#38bdf8", lw=1.1, label="Propagated Earth Range (to Jan 2027)")
+    ax6.plot(prop_series["days"], prop_series["moon_rmag"] / 1e5, color="#fbbf24", lw=1.0, alpha=0.85, label="Propagated Moon Range")
+    ax6.axvline(gmat["days"][-1], color="#94a3b8", lw=1.0, linestyle="--", label="GMAT Handoff Epoch")
+    ax6.set_title("6. Earth & Moon Range Profiles (Jul 2022 – Jan 2027)", fontsize=12, fontweight="bold")
+    ax6.set_xlabel("Elapsed Mission Time Since TLI Epoch (Days)")
+    ax6.set_ylabel("Range (10^5 km)")
+    ax6.grid(True, alpha=0.25)
+    ax6.legend(loc="best")
+    plt.tight_layout()
+    plt.show()
+
+    # --- 7. Specific Orbital Energy (C3) & Osculating Eccentricity ---
+    fig7, (ax7a, ax7b) = plt.subplots(2, 1, figsize=(10, 7), dpi=110, sharex=True)
+    ax7a.plot(gmat["days"], gmat["c3"], color="#f43f5e", lw=1.4, label="GMAT C3")
+    ax7a.plot(prop_series["days"], prop_series["c3"], color="#a855f7", lw=1.1, label="Propagated C3")
+    ax7a.axhline(0.0, color="#22c55e", lw=0.9, linestyle="--", label="Escape Threshold (C3 = 0)")
+    ax7a.set_title("7. Specific Orbital Energy (C3) & Osculating Eccentricity", fontsize=12, fontweight="bold")
+    ax7a.set_ylabel("C3 (km^2/s^2)")
+    ax7a.grid(True, alpha=0.25)
+    ax7a.legend(loc="best")
+
+    ax7b.plot(prop_series["days"], prop_series["ecc"], color="#38bdf8", lw=1.1, label="Osculating Eccentricity (e)")
+    ax7b.axhline(1.0, color="#22c55e", lw=0.9, linestyle="--", label="Parabolic (e = 1.0)")
+    ax7b.set_xlabel("Elapsed Mission Time Since TLI Epoch (Days)")
+    ax7b.set_ylabel("Eccentricity (e)")
+    ax7b.grid(True, alpha=0.25)
+    ax7b.legend(loc="best")
+    plt.tight_layout()
+    plt.show()
+
+    # --- 8. Osculating Inclination & RAAN (Third-Body Secular Pumping) ---
+    fig8, (ax8a, ax8b) = plt.subplots(2, 1, figsize=(10, 7), dpi=110, sharex=True)
+    ax8a.plot(prop_series["days"], prop_series["inc"], color="#fbbf24", lw=1.1)
+    ax8a.set_title("8. Osculating J2000 Inclination & RAAN Evolution", fontsize=12, fontweight="bold")
+    ax8a.set_ylabel("Inclination (deg)")
+    ax8a.grid(True, alpha=0.25)
+
+    ax8b.plot(prop_series["days"], prop_series["raan"], color="#34d399", lw=1.1)
+    ax8b.set_xlabel("Elapsed Mission Time Since TLI Epoch (Days)")
+    ax8b.set_ylabel("RAAN (deg)")
+    ax8b.grid(True, alpha=0.25)
+    plt.tight_layout()
+    plt.show()
+
+    # --- 9. Perturbing Acceleration Budget (Log Scale, m/s^2) ---
+    fig9, ax9 = plt.subplots(figsize=(10, 5.5), dpi=110)
+    acc = prop_series["acc"]
+    ax9.semilogy(prop_series["days"], acc["2body"], color="#38bdf8", lw=1.1, label="Earth Two-Body")
+    ax9.semilogy(prop_series["days"], acc["moon"], color="#fbbf24", lw=1.1, label="Lunar 3rd-Body")
+    ax9.semilogy(prop_series["days"], acc["sun"], color="#f97316", lw=1.1, label="Solar 3rd-Body")
+    ax9.semilogy(prop_series["days"], acc["harmonics"], color="#f43f5e", lw=1.0, label="Earth J2+J3+J4")
+    ax9.semilogy(prop_series["days"], acc["srp"], color="#22c55e", lw=1.0, label="Cannonball SRP (with Shadow)")
+    ax9.semilogy(prop_series["days"], acc["planets"], color="#a855f7", lw=0.9, label="Jupiter + Venus 3rd-Body")
+    ax9.set_title("9. Force Model Perturbing Acceleration Magnitudes (m/s^2)", fontsize=12, fontweight="bold")
+    ax9.set_xlabel("Elapsed Mission Time Since TLI Epoch (Days)")
+    ax9.set_ylabel("Acceleration (m/s^2)")
+    ax9.grid(True, which="both", alpha=0.2)
+    ax9.legend(loc="best", ncol=2, fontsize=8.5)
+    plt.tight_layout()
+    plt.show()
+
+    # --- 10. Topocentric Polar Skyplot (Az / El) ---
+    fig10 = plt.figure(figsize=(8, 8), dpi=110)
+    ax10 = fig10.add_subplot(111, projection="polar")
+    ax10.set_theta_zero_location("N")
+    ax10.set_theta_direction(-1)
+    if len(vis["az"]) > 0:
+        sc = ax10.scatter(
+            np.radians(vis["az"]), 90.0 - vis["el"],
+            c=vis["days"], cmap="viridis", s=6, alpha=0.8
+        )
+        cbar = plt.colorbar(sc, ax=ax10, pad=0.08, shrink=0.8)
+        cbar.set_label("Elapsed Mission Day")
+    ax10.set_ylim(0, 90)
+    ax10.set_yticks([0, 30, 60, 80, 90])
+    ax10.set_yticklabels(["90° (Zenith)", "60°", "30°", f"{int(EL_MASK_DEG)}° Mask", "0°"])
+    ax10.set_title(f"10. Topocentric Skyplot — {OBS_NAME} (El >= {EL_MASK_DEG}°)", fontsize=12, fontweight="bold", pad=16)
+    plt.tight_layout()
+    plt.show()
+
+    # --- 11. S-Band Downlink Doppler Shift & Drift Rate ---
+    fig11, (ax11a, ax11b) = plt.subplots(2, 1, figsize=(10, 7), dpi=110, sharex=True)
+    if len(vis["days"]) > 0:
+        ax11a.scatter(vis["days"], vis["doppler_khz"], color="#34d399", s=6, alpha=0.8)
+        ax11a.axhline(0, color="#64748b", lw=0.9, linestyle="--")
+        ax11b.scatter(vis["days"], vis["doppler_rate_hzs"], color="#38bdf8", s=6, alpha=0.8)
+        ax11b.axhline(0, color="#64748b", lw=0.9, linestyle="--")
+    ax11a.set_title(f"11. Downlink Doppler Offset & Drift Rate ({F0_MHZ:.1f} MHz)", fontsize=12, fontweight="bold")
+    ax11a.set_ylabel("Doppler Shift (kHz)")
+    ax11a.grid(True, alpha=0.25)
+    ax11b.set_xlabel("Elapsed Mission Time Since TLI Epoch (Days)")
+    ax11b.set_ylabel("Doppler Rate (Hz/s)")
+    ax11b.grid(True, alpha=0.25)
+    plt.tight_layout()
+    plt.show()
+
+    # --- 12. Free-Space Path Loss (FSPL) & Sub-Satellite Ground Track ---
+    fig12, (ax12a, ax12b) = plt.subplots(2, 1, figsize=(10, 7.5), dpi=110)
+    if len(vis["days"]) > 0:
+        sc12 = ax12a.scatter(vis["days"], vis["fspl_db"], c=vis["el"], cmap="plasma", s=7, alpha=0.85)
+        cbar12 = plt.colorbar(sc12, ax=ax12a)
+        cbar12.set_label("Elevation (deg)")
+    ax12a.set_title(f"12A. S-Band Free-Space Path Loss ({F0_MHZ:.1f} MHz)", fontsize=11, fontweight="bold")
+    ax12a.set_xlabel("Elapsed Mission Time Since TLI Epoch (Days)")
+    ax12a.set_ylabel("FSPL (dB)")
+    ax12a.grid(True, alpha=0.25)
+
+    ax12b.scatter(prop_series["sub_lon"], prop_series["sub_lat"], c=prop_series["days"], cmap="cool", s=3, alpha=0.7)
+    ax12b.scatter([OBS_LON_DEG], [OBS_LAT_DEG], color="#f43f5e", s=60, marker="^", zorder=5, label=OBS_NAME)
+    ax12b.set_xlim(-180, 180)
+    ax12b.set_ylim(-90, 90)
+    ax12b.set_title("12B. Sub-Satellite Geocentric Ground Track (Lat / Lon)", fontsize=11, fontweight="bold")
+    ax12b.set_xlabel("Longitude (deg)")
+    ax12b.set_ylabel("Latitude (deg)")
+    ax12b.grid(True, alpha=0.25)
+    ax12b.legend(loc="best")
+    plt.tight_layout()
+    plt.show()
+
+# ==============================================================================
+# 10. MAIN EXECUTION
+# ==============================================================================
+if __name__ == "__main__":
+    gmat = parse_gmat_string(RAW_GMAT_DATA)
+    total_prop_days = (TARGET_END_SEC - gmat["t_sec"][0]) / 86400.0
+    print(f"Loaded {len(gmat['t_sec'])} GMAT rows | Initial Epoch: {gmat['utc'][0]}")
+    print(f"Target Propagation End: {TARGET_END_UTC} ({total_prop_days:.2f} elapsed days)")
+
+    # 1. Fit 6-DOF J2000 state at anchor epoch with DOPRI5 + High-Fidelity Force Model
+    t_anchor, state_anchor = fit_anchor_state(
+        gmat["t_sec"], gmat["c3"], gmat["pos"], fit_arc_hours=FIT_ARC_HOURS, anchor_at_end=ANCHOR_AT_END
+    )
+    print("Fitted Anchor State [x, y, z, vx, vy, vz]:")
+    print(np.array2string(state_anchor, precision=6, suppress_small=True))
+
+    # 2. Propagate forward to Jan 2027 & evaluate topocentric + RF + perturbation diagnostics
+    prop_states, prop_series, vis, csv_output = analyze_full_mission(
+        gmat["t_sec"][0], t_anchor, state_anchor, TARGET_END_SEC, step_sec=3600.0
+    )
+
+    print(f"\nVisible Station Points (El >= {EL_MASK_DEG}°): {len(vis['days'])}")
+    if len(vis["days"]) > 0:
+        max_el_idx = int(np.argmax(vis["el"]))
+        max_dop_idx = int(np.argmax(np.abs(vis["doppler_khz"])))
+        min_fspl_idx = int(np.argmin(vis["fspl_db"]))
+        print(f"  Peak Elevation : {vis['el'][max_el_idx]:.2f}° at {vis['utc'][max_el_idx]} (Range: {vis['range_km'][max_el_idx]:.1f} km)")
+        print(f"  Peak Doppler   : {vis['doppler_khz'][max_dop_idx]:+.3f} kHz at {vis['utc'][max_dop_idx]} (FSPL: {vis['fspl_db'][max_dop_idx]:.2f} dB)")
+        print(f"  Minimum FSPL   : {vis['fspl_db'][min_fspl_idx]:.2f} dB at {vis['utc'][min_fspl_idx]} (Range: {vis['range_km'][min_fspl_idx]:.1f} km)")
+
+    print("\nFirst 10 Visible Pass Rows:")
+    for row in csv_output[:11]:
+        print("  " + row)
+
+    print("\nFinal 5 Visible Pass Rows (Approaching Jan 2027):")
+    for row in csv_output[-5:]:
+        print("  " + row)
+
+    # 3. Render all 12 individual figures
+    render_individual_plots(gmat, prop_states, prop_series, vis)
