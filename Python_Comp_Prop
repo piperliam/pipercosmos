@@ -3,6 +3,9 @@ from datetime import datetime, timezone
 import numpy as np
 import matplotlib.pyplot as plt
 
+
+#Sinple Python Script to take in GMAT derivied scrupt data and then propigate it in lower fed for use on pythonista/python
+
 try:
     from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
     HAS_3D = True
